@@ -1,14 +1,16 @@
 # Memory-Aware Agent Serving
 
-CSE 291A: Systems for LLMs and AI Agents
+**CSE 291A: Systems for LLMs and AI Agents**
 
 This project studies how to serve multi-step LLM agents efficiently under limited compute and memory.
 
 The project began with a fixed-concurrency FIFO serving baseline. Phase 1 showed that increasing concurrency improves throughput until the server becomes compute/decode saturated, while process memory remains relatively flat because `llama.cpp` preallocates KV-cache capacity.
 
-Based on these findings, the project shifted in Phase 2 toward **KV-cache management during agent tool pauses**. The main question is:
+Based on these findings, Phase 2 shifts toward **KV-cache management during agent tool pauses**.
 
-> When an agent pauses for a tool call, should its KV cache stay on the GPU, be moved to CPU memory or SSD, or be discarded and recomputed later?
+The main question is:
+
+> When an agent pauses for a tool call, should its KV cache remain resident, be saved and restored later, or be discarded and recomputed when the agent resumes?
 
 We evaluate several KV-management policies using controlled microbenchmarks, realistic agent traces, and a real ReAct agent workload.
 
@@ -43,9 +45,7 @@ and concurrency levels:
 1, 2, 4, 8, 16, 32
 ```
 
-Each configuration is repeated across multiple trials with fixed-seed ordering and controlled cache state.
-
----
+Each configuration is repeated across multiple trials with fixed-seed ordering and controlled reusable cache state.
 
 ## Phase 1 Metrics
 
@@ -66,13 +66,11 @@ Collected metrics include:
 - VRAM when available,
 - failures and timeouts.
 
----
-
 ## Phase 1 Findings
 
 ### Throughput improves with concurrency, then saturates
 
-Throughput increases substantially from concurrency 1 to 16, but changes very little between 16 and 32.
+Throughput increases substantially from concurrency 1 to 16, but changes very little between concurrency 16 and 32.
 
 For the ~1k workload:
 
@@ -88,7 +86,7 @@ The same plateau appears for larger contexts.
 
 Higher concurrency reduces FIFO queueing, but active requests increasingly compete for the same inference capacity.
 
-For the ~4k workload, mean execution time grows from roughly:
+For the ~4k workload, mean execution time grows from approximately:
 
 ```text
 Concurrency 1:   ~3 s
@@ -97,7 +95,7 @@ Concurrency 16: ~18 s
 Concurrency 32: >31 s
 ```
 
-This suggests that once the server is saturated, additional concurrency mainly creates contention rather than increasing completed work.
+Once the server is saturated, additional concurrency mainly increases contention rather than completed work.
 
 ### Longer contexts are more expensive
 
@@ -110,137 +108,645 @@ Longer-context workloads consistently show:
 
 ### Process memory remains mostly flat
 
-Peak process memory stays around roughly 1.9–2.0 GB across most configurations.
+Peak process memory remains around roughly 1.9–2.0 GB across most Phase 1 configurations.
 
-This is largely because `llama.cpp` preallocates KV-cache capacity, so process RSS does not track request pressure very well.
+This is largely because `llama.cpp` preallocates KV-cache capacity, so process RSS is not a strong signal of changing request pressure.
 
 ### Prefix caching materially affects serving cost
 
-Earlier experiments reused cached prompt state across trials, which made repeated long-context requests artificially cheap.
+Earlier experiments reused cached prompt state across trials, causing repeated long-context requests to appear artificially cheap.
 
 Final Phase 1 experiments therefore clear reusable state between trials.
 
 ### No failures were observed
 
-Across the tested configurations:
-
 ```text
 Failure rate: 0%
 ```
-
----
 
 ## Phase 1 Bottleneck
 
 The dominant bottleneck in the Phase 1 setup is **decode / compute capacity rather than physical memory exhaustion**.
 
-Throughput largely saturates around concurrency 16 while execution time continues increasing. This means simple adaptive concurrency based only on process memory has little useful signal in the current runtime.
+Throughput largely saturates around concurrency 16 while execution time continues increasing. Simple adaptive concurrency based only on process memory therefore has little useful signal in this runtime.
 
-These results motivated the Phase 2 shift toward direct KV-cache management.
-
----
-
-# Phase 2: KV-Cache Management During Agent Tool Pauses
-
-Phase 2 studies what to do with an agent's KV cache while the agent is waiting for an external tool.
-
-The system can choose among several actions:
-
-- **Keep:** retain KV state on the GPU
-- **CPU offload:** move KV state to CPU memory (its cost was measured, but it is not used as a policy option)
-- **SSD offload:** move KV state to storage
-- **Recompute:** discard KV state and rebuild it when the agent resumes
-
-The goal is to minimize wasted compute, transfer cost, and memory occupancy while maintaining low latency.
+These results motivated the Phase 2 shift toward direct management of KV state across agent steps.
 
 ---
 
-## KV Cost Characterization
+# Phase 2: KV Management During Agent Tool Pauses
 
-We added direct measurements of:
+Multi-step agents alternate between model inference and external tool calls. While an agent waits for a tool result, its model state may remain unused even though other agents need inference capacity.
+
+At each pause, we consider several possible behaviors:
+
+- **Preserve:** keep the slot and KV state reserved
+- **Release:** free the slot and reuse the KV only if it survives; otherwise recompute
+- **SSD offload:** explicitly save KV state and restore it when the agent resumes
+- **Recompute:** discard state and rebuild the prefix later
+
+We also characterize the cost of host/CPU prompt caching. CPU cache behavior is measured, but CPU offload is not currently a standalone scheduling policy.
+
+The goal is to minimize unnecessary recomputation, transfer overhead, slot contention, and memory occupancy while maintaining low latency.
+
+---
+
+# Experimental Hardware
+
+Results in this repository were collected on multiple development platforms. Hardware is reported alongside results because recomputation and KV-transfer costs are platform dependent.
+
+## Apple M3 Pro reproduction machine
+
+Recent local reproduction experiments were run on:
+
+```text
+Machine:         14-inch MacBook Pro
+Model ID:        Mac15,6
+Model number:    MRX33LL/A
+Chip:            Apple M3 Pro
+CPU:             11 cores
+                 5 performance + 6 efficiency
+GPU:             14-core integrated Apple GPU
+Memory:          18 GB unified memory
+Metal support:   Metal 4
+Architecture:    Darwin arm64
+```
+
+`llama.cpp` version:
+
+```text
+version: 0.7.0
+build:   11669
+commit:  620d2225c
+```
+
+Because Apple Silicon uses **unified memory**, the GPU does not have a separate dedicated VRAM pool. CPU and GPU allocations share the same physical memory.
+
+## Other development hardware
+
+Earlier development also used an NVIDIA RTX 5070 Laptop GPU system.
+
+Results from different machines are kept separate because the relative cost of recomputation, storage transfer, and KV reuse depends strongly on the hardware.
+
+Final target-hardware / AWS validation is still pending.
+
+---
+
+# Memory Measurement Methodology
+
+Memory numbers are reported according to what the platform exposes.
+
+### Process memory
+
+Process RSS is collected using `psutil`.
+
+On macOS, RSS reflects process memory within Apple's unified-memory architecture and should **not** be interpreted as dedicated GPU VRAM.
+
+### NVIDIA GPU memory
+
+When NVIDIA hardware is available, VRAM is collected using NVML through `nvidia-ml-py`.
+
+### KV-cache size
+
+Phase 2 directly measures KV-cache file size through the KV cost probe.
+
+This lets us report:
+
+- bytes per token,
+- approximate KV size for different context lengths,
+- save/restore cost,
+- recomputation cost,
+- host-cache behavior.
+
+These measurements are more directly relevant to the Phase 2 problem than process RSS alone.
+
+---
+
+# KV Cost Characterization
+
+We directly measure:
 
 - KV size per token,
 - recomputation cost,
-- CPU save/restore cost,
-- SSD save/restore cost,
+- KV preserve/reuse cost,
+- SSD save cost,
+- SSD restore cost,
+- host-cache reuse cost,
 - TTFT,
 - TPOT.
 
-These measurements provide the basic cost model used by the Phase 2 policies.
+These measurements provide the cost model used by the Phase 2 policies.
+
+## M3 Pro KV cost results
+
+Median values over three repeats:
+
+| Context | KV size | Recompute | Preserve | SSD save | SSD restore | Host-cache prefill | Host-cache wall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ~1k | 28.5 MiB | 776 ms | 21.6 ms | 7.6 ms | 2.6 ms | 22.4 ms | 30.4 ms |
+| ~2k | 56.3 MiB | 1,536 ms | 23.6 ms | 14.3 ms | 5.0 ms | 23.4 ms | 41.5 ms |
+| ~4k | 112.7 MiB | 3,337 ms | 26.3 ms | 30.9 ms | 10.2 ms | 26.8 ms | 72.4 ms |
+
+The measured KV footprint is approximately:
+
+```text
+~28.2 KiB per token
+```
+
+which scales almost linearly:
+
+```text
+~1k context  -> 28.5 MiB
+~2k context  -> 56.3 MiB
+~4k context  -> 112.7 MiB
+```
+
+The key observation is that recomputation becomes much more expensive as context grows, while retaining or recovering KV state remains comparatively cheap.
+
+For a ~4k context:
+
+```text
+Recompute:              ~3.34 s
+Preserve/reuse:          ~26 ms
+SSD save + restore:      ~41 ms
+Host-cache prefill:      ~27 ms
+Host-cache wall time:    ~72 ms
+```
+
+This cost gap strongly motivates retaining or offloading KV state rather than recomputing long prefixes whenever possible.
+
+The host-cache experiment also successfully reused essentially the full prefix:
+
+```text
+~1k: ~1030 cached tokens
+~2k: ~2050 cached tokens
+~4k: ~4110 cached tokens
+```
 
 ---
 
-## Idle-Period Sweep
+# Idle-Period Sweep
 
-We added an idle-period sweep to measure how tool-call duration changes the preferred KV action.
+We measure how tool-call duration affects retained KV state and the cost of resuming an agent.
 
-This directly studies the central Phase 2 tradeoff:
+This directly studies the Phase 2 tradeoff:
 
-- short pauses may favor keeping KV on the GPU,
-- longer pauses may justify offloading or evicting,
-- recomputation may be cheaper than storing state in some cases.
+- short pauses may favor retaining KV,
+- longer pauses create more opportunity for another agent to use the slot,
+- displaced state may need to be restored or recomputed.
+
+Example:
+
+```bash
+python -m src.run_experiment \
+  --concurrency 1 4 8 16 \
+  --context-repeats 90 \
+  --agent-history \
+  --tool-delay 2 \
+  --output-dir results/runs/idle_sweep_delay2
+```
+
+Multiple delay runs can be summarized with:
+
+```bash
+python analysis/idle_sweep.py \
+  results/runs/idle_sweep_delay0.5 \
+  results/runs/idle_sweep_delay2 \
+  results/runs/idle_sweep_delay8
+```
 
 ---
 
-## Trace-Driven Evaluation
+# Trace-Driven Evaluation
 
-We added a scaled-down TraceLab-style agent workload with realistic:
+We use a scaled TraceLab workload derived from real coding-agent traces.
+
+The workload preserves important agent characteristics including:
 
 - multi-step request sequences,
-- tool timings,
+- real tool-call timing patterns,
 - context growth,
 - model pauses,
-- KV reuse opportunities.
+- reusable prefixes,
+- heterogeneous episode lengths.
 
-The trace replay framework evaluates KV policies at each pause in the agent trajectory.
+Trace replay makes a KV-management decision at each agent pause.
+
+The prepared workload is stored in:
+
+```text
+workloads/tracelab_episodes.json
+```
 
 ---
 
-## KV Policies
+# Phase 2 Policies
 
 Implemented policies include:
 
-- always keep (`preserve`),
-- release: free the slot and recompute only if it was overwritten (`release`, llama-server's default behavior),
-- always offload to SSD (`offload`),
-- a fixed admission limit (`--max-active`),
-- on-demand min-waste,
-- TTL-based policies,
-- tail-aware min-waste.
+### `preserve`
 
-The min-waste family chooses an action using estimated costs for:
+Always keep the agent's slot and KV state reserved.
 
-- memory occupancy,
-- recomputation,
-- transfer,
+### `release`
+
+Release the slot during a tool call.
+
+If the cached state is overwritten before the agent returns, its context must be recomputed.
+
+This approximates `llama-server`'s default behavior.
+
+### `offload`
+
+Explicitly save KV state to disk at every tool pause and restore it on return.
+
+### Fixed admission
+
+Limit the number of concurrently active episodes using:
+
+```text
+--max-active K
+```
+
+### TTL
+
+Retain state for a fixed time-to-live before allowing it to be reclaimed.
+
+### Min-waste
+
+Make reclaim decisions using measured costs such as:
+
+- recomputation cost,
+- transfer cost,
 - expected pause duration,
-- future reuse.
+- current slot demand,
+- expected future reuse.
 
-TTL parameters are tuned on a development split and evaluated on a held-out test split.
+### Tail-aware min-waste
 
----
+The current strongest policy extends min-waste with a tail-aware estimate.
 
-## Real Agent Evaluation
+If an agent has already waited longer than predicted, the elapsed wait provides evidence that the current tool call belongs to the heavy tail of the duration distribution.
 
-We also added a real **ReAct agent on HotpotQA** and evaluate it under the KV-management policies.
-
-This complements the controlled microbenchmarks and trace replay with an actual end-to-end tool-using agent workload.
-
-The full evaluation therefore spans three levels:
-
-1. controlled microbenchmarks,
-2. trace-driven replay,
-3. real agent execution.
+The final policy also uses **ready-step priority** so agents that have returned from tools can resume promptly.
 
 ---
 
-## Tail-Aware Min-Waste
+# Running Phase 2
 
-The current strongest policy is a **tail-aware min-waste reclaim policy**.
+Phase 2 uses a tighter KV budget so active agents can outnumber available slots.
 
-This policy was selected using development data and then evaluated on a held-out test split.
+Start a four-slot server:
 
-Rather than optimizing only average cost, it also accounts for tail behavior when deciding which KV state to retain or reclaim.
+```bash
+mkdir -p results/slot_cache_phase2
+
+llama-server \
+  -hf Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M \
+  --host 127.0.0.1 \
+  --port 8090 \
+  -c 16384 \
+  -np 4 \
+  -ngl 99 \
+  --cache-ram 0 \
+  --slot-save-path results/slot_cache_phase2
+```
+
+Verify:
+
+```bash
+curl http://127.0.0.1:8090/health
+curl http://127.0.0.1:8090/slots
+```
+
+## Held-out TraceLab evaluation
+
+Final policy:
+
+```bash
+python -m src.agent_replay \
+  --policy min_waste \
+  --split test \
+  --server-url http://127.0.0.1:8090 \
+  --save-dir results/slot_cache_phase2 \
+  --arrival-rate 0.6 \
+  --ready-priority \
+  --tail-aware \
+  --trials 5 \
+  --seed 42 \
+  --output-dir results/phase2_minwaste_test
+```
+
+Release/default baseline:
+
+```bash
+python -m src.agent_replay \
+  --policy release \
+  --split test \
+  --server-url http://127.0.0.1:8090 \
+  --save-dir results/slot_cache_phase2 \
+  --arrival-rate 0.6 \
+  --trials 5 \
+  --seed 42 \
+  --output-dir results/phase2_release_test
+```
+
+Always-offload baseline:
+
+```bash
+python -m src.agent_replay \
+  --policy offload \
+  --split test \
+  --server-url http://127.0.0.1:8090 \
+  --save-dir results/slot_cache_phase2 \
+  --arrival-rate 0.6 \
+  --trials 5 \
+  --seed 42 \
+  --output-dir results/phase2_offload_test
+```
+
+---
+
+# M3 Pro Reproduction Results
+
+At repository commit:
+
+```text
+07074dd412ba3593706ab37e2810cbadd1c8ab2a
+```
+
+we independently reran the held-out TraceLab test evaluation on the Apple M3 Pro machine described above.
+
+Configuration:
+
+```text
+Split:          test
+Arrival rate:   0.6 episodes/s
+Trials:         5
+Server slots:   4
+Policy:         tail-aware min-waste + ready-step priority
+```
+
+## Aggregate results
+
+| Policy | Mean non-tool time | Computed tokens | Mean slot wait |
+|---|---:|---:|---:|
+| **Tail-aware min-waste** | **54.26 s** | **38,251** | **2.90 s** |
+| Always offload | 63.22 s | 38,251 | 3.55 s |
+| Release / default | 268.51 s | 377,816 | 16.97 s |
+
+The release/default policy performs substantially more recomputation:
+
+```text
+Release/default computed tokens:    ~377,816
+Tail-aware min-waste computed:      ~38,251
+```
+
+while the tail-aware policy eliminates return-time KV recomputation in these trials.
+
+All evaluated policies produced:
+
+```text
+0 output mismatches
+```
+
+---
+
+# Statistical Significance
+
+We use paired bootstrap confidence intervals over matched episodes.
+
+Each policy replays the same test episodes with the same arrival seeds, allowing per-episode paired comparison.
+
+## Tail-aware min-waste vs release/default
+
+Mean non-tool latency:
+
+```text
+Tail-aware min-waste: 54.26 s
+Release/default:      268.51 s
+```
+
+Relative reduction:
+
+```text
+79.8% lower mean non-tool latency
+95% CI: 77.0% to 82.4% lower
+```
+
+Paired difference:
+
+```text
+-214.24 s
+95% CI: -221.22 s to -206.86 s
+```
+
+Median completion-time difference:
+
+```text
+-232.96 s
+95% CI: -238.59 s to -225.64 s
+```
+
+The confidence interval excludes zero.
+
+## Tail-aware min-waste vs always-offload
+
+Mean non-tool latency:
+
+```text
+Tail-aware min-waste: 54.26 s
+Always offload:       63.22 s
+```
+
+Relative reduction:
+
+```text
+14.2% lower mean non-tool latency
+95% CI: 10.4% to 18.2% lower
+```
+
+Paired difference:
+
+```text
+-8.96 s
+95% CI: -11.53 s to -6.60 s
+```
+
+Median completion-time difference:
+
+```text
+-5.41 s
+95% CI: -8.68 s to -1.72 s
+```
+
+This confidence interval also excludes zero.
+
+These M3 Pro results show that the adaptive policy is better not only than release/recompute behavior, but also than blindly offloading every paused agent.
+
+The exact magnitude of the improvement is hardware dependent and should not be directly combined with results from the RTX 5070 Laptop GPU.
+
+---
+
+# Real Agent Evaluation
+
+We also evaluate the policies using a real **ReAct agent on HotpotQA**.
+
+This provides an end-to-end tool-using agent workload rather than a replay-only benchmark.
+
+The prepared task set is:
+
+```text
+workloads/hotpotqa_tasks.json
+```
+
+Example:
+
+```bash
+python -m src.react_agent \
+  --policy min_waste \
+  --tail-aware \
+  --ready-priority \
+  --split test \
+  --arrival-rate 2 \
+  --trials 3 \
+  --save-dir SLOT_DIR
+```
+
+HotpotQA generally uses shorter contexts than the TraceLab workload, making recomputation cheaper.
+
+As a result, KV management provides smaller gains on this workload.
+
+This acts as a useful boundary case: aggressive KV management is most valuable for workloads with longer contexts, repeated agent steps, and substantial contention.
+
+---
+
+# KV Cost Probe
+
+Example server configuration for KV characterization:
+
+```bash
+mkdir -p results/slot_cache_kvprobe
+
+llama-server \
+  -hf Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M \
+  --host 127.0.0.1 \
+  --port 8090 \
+  -c 32768 \
+  -np 4 \
+  -ngl 99 \
+  --cache-ram 0 \
+  --slot-save-path results/slot_cache_kvprobe
+```
+
+Run:
+
+```bash
+python experiments/kv_cost_probe.py \
+  --server http://127.0.0.1:8090 \
+  --lengths 1024 2048 4096 \
+  --repeats 3 \
+  --label m3pro_f16 \
+  --out results/kv_cost/m3pro_f16 \
+  --save-dir results/slot_cache_kvprobe
+```
+
+For host-cache characterization, restart the server with host cache enabled and run:
+
+```bash
+python experiments/kv_cost_probe.py \
+  --server http://127.0.0.1:8090 \
+  --lengths 1024 2048 4096 \
+  --repeats 3 \
+  --label m3pro_hostcache \
+  --out results/kv_cost/m3pro_hostcache \
+  --save-dir results/slot_cache_hostprobe \
+  --host-cache
+```
+
+---
+
+# Analysis
+
+| Script | Purpose |
+| --- | --- |
+| `analysis/analyze.py` | Phase 1 aggregate analysis and plots |
+| `analysis/ttft_tpot.py` | TTFT / TPOT analysis |
+| `analysis/idle_sweep.py` | Idle-period and KV-retention analysis |
+| `analysis/compare_policies.py` | Phase 2 policy comparison |
+| `analysis/significance.py` | Paired bootstrap confidence intervals |
+| `analysis/explain_tail.py` | Predicted vs. actual tool time and reclaim behavior |
+| `analysis/plot_boundary.py` | Boundary-condition experiments |
+| `analysis/answer_agreement.py` | Real-agent answer agreement |
+
+Example policy comparison:
+
+```bash
+python analysis/compare_policies.py results
+```
+
+Example significance analysis:
+
+```bash
+python analysis/significance.py \
+  results/phase2_m3pro_compare \
+  --baseline release \
+  --bootstrap 10000 \
+  --seed 42 \
+  --out results/significance_vs_release.csv
+```
+
+---
+
+# Results Map
+
+| Folder | Experiment |
+| --- | --- |
+| `results/runs/` | Phase 1 sweeps and idle-period experiments |
+| `results/kv_cost/` | KV cost characterization |
+| `results/idle_sweep/` | KV reuse across tool pauses |
+| `results/replay/m3` | Early policy development |
+| `results/replay/m4_dev` | Development-split tuning |
+| `results/replay/tail_dev` | Tail-aware development experiments |
+| `results/replay/test` | Held-out policy evaluation |
+| `results/replay/tail_test` | Held-out tail-aware evaluation |
+| `results/replay/boundary/` | Boundary-condition studies |
+| `results/react/` | ReAct / HotpotQA evaluation |
+| `results/phase2_minwaste_test/` | M3 Pro min-waste reproduction |
+| `results/phase2_offload_test/` | M3 Pro offload reproduction |
+| `results/phase2_release_test/` | M3 Pro release reproduction |
+| `results/significance_vs_release.csv` | M3 Pro paired bootstrap vs release |
+| `results/significance_vs_offload.csv` | M3 Pro paired bootstrap vs offload |
+
+---
+
+# Data Sources
+
+## TraceLab
+
+TraceLab coding-agent trace dataset, SyFI Lab, University of Washington, CC BY 4.0.
+
+The repository contains a scaled sample at:
+
+```text
+workloads/tracelab_episodes.json
+```
+
+To rebuild it, download `syfi_coding_trace.jsonl.gz` from TraceLab release v0.0.2 and run:
+
+```bash
+python scripts/prepare_tracelab.py <path>
+```
+
+## HotpotQA
+
+HotpotQA, Yang et al., EMNLP 2018, CC BY-SA 4.0.
+
+The repository contains a 60-question sample of the distractor validation split:
+
+```text
+workloads/hotpotqa_tasks.json
+```
 
 ---
 
@@ -248,229 +754,98 @@ Rather than optimizing only average cost, it also accounts for tail behavior whe
 
 ```text
 .
-├── analysis/          # analysis and plotting scripts (Phase 1 and 2)
-├── experiments/       # kv_cost_probe.py
-├── results/           # raw measurements, summaries, plots
-├── scripts/           # prepare_tracelab.py, prepare_hotpotqa.py
+├── analysis/
+│   ├── analyze.py
+│   ├── answer_agreement.py
+│   ├── compare_policies.py
+│   ├── explain_tail.py
+│   ├── idle_sweep.py
+│   ├── plot_boundary.py
+│   ├── significance.py
+│   └── ttft_tpot.py
+│
+├── experiments/
+│   └── kv_cost_probe.py
+│
+├── results/
+│
+├── scripts/
+│   ├── prepare_hotpotqa.py
+│   └── prepare_tracelab.py
+│
 ├── src/
-│   ├── client.py, gpu_memory.py, metrics.py
-│   ├── run_experiment.py, scheduler.py, workload.py   # Phase 1 FIFO baseline
-│   ├── kv_manager.py                                   # Phase 2 slot pool + KV policies
-│   ├── agent_replay.py                                 # Phase 2 trace replay
-│   └── react_agent.py                                  # Phase 2 real ReAct agent
-├── workloads/         # tracelab_episodes.json, hotpotqa_tasks.json
+│   ├── agent_replay.py
+│   ├── client.py
+│   ├── gpu_memory.py
+│   ├── kv_manager.py
+│   ├── metrics.py
+│   ├── react_agent.py
+│   ├── run_experiment.py
+│   ├── scheduler.py
+│   └── workload.py
+│
+├── workloads/
+│   ├── hotpotqa_tasks.json
+│   └── tracelab_episodes.json
+│
 ├── PROJECT_REPORT1027.md
 ├── README.md
 └── requirements.txt
 ```
 
-Additional Phase 2 scripts and evaluation code implement KV-cost probes, trace replay, KV policies, TTL tuning, and the real-agent evaluation.
-
----
-
-# Setup
-
-## 1. Create and activate the Python environment
-
-Use Python 3.12 (the pinned `numpy==2.0.2` does not install on 3.13).
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-## 2. Install llama.cpp
-
-On macOS:
-
-```bash
-brew install llama.cpp
-```
-
-On Windows or Linux, download a prebuilt release from <https://github.com/ggml-org/llama.cpp/releases> (we used build b11748 with CUDA 13.4 on Windows).
-
-## 3. Start llama-server
-
-```bash
-mkdir -p results/slot_cache
-```
-
-```bash
-llama-server \
-  -hf Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M \
-  --host 127.0.0.1 \
-  --port 8080 \
-  -c 32768 \
-  -np 8 \
-  -ngl 99 \
-  --cache-ram 0 \
-  --slot-save-path results/slot_cache
-```
-
-Verify:
-
-```bash
-curl http://127.0.0.1:8080/health
-```
-
-Expected response:
-
-```json
-{"status":"ok"}
-```
-
----
-
-# Running the Phase 1 Sweep
-
-```bash
-python -m src.run_experiment \
-  --concurrency 1 2 4 8 16 32 \
-  --trials 3 \
-  --seed 42 \
-  --tasks-per-type 12 \
-  --context-repeats 30 60 120
-```
-
-Each sweep creates a new output directory under:
-
-```text
-results/runs/
-```
-
----
-
-# Generating Phase 1 Results
-
-```bash
-python analysis/analyze.py \
-  --results-dir results/runs/<RUN_DIRECTORY>
-```
-
-Example outputs include:
-
-```text
-summary_aggregated.csv
-request_summary.csv
-
-throughput_vs_concurrency.png
-completion_time_vs_concurrency.png
-queue_time_vs_concurrency.png
-execution_time_vs_concurrency.png
-tail_latency_vs_concurrency.png
-memory_vs_concurrency.png
-failure_rate_vs_concurrency.png
-
-report.html
-```
-
----
-
-# Phase 1 Extras: TTFT/TPOT, Idle Periods, KV Costs
-
-```
-# TTFT / TPOT from the per-request logs of a run
-python analysis/ttft_tpot.py --results-dir results/runs/<run folder>
-
-# Idle periods between agent steps (one run per tool delay)
-python -m src.run_experiment --concurrency 1 4 8 16 --context-repeats 90 --agent-history --tool-delay 2 \
-  --output-dir results/runs/idle_sweep_delay2
-python analysis/idle_sweep.py results/runs/idle_sweep_delay0.5 results/runs/idle_sweep_delay2 results/runs/idle_sweep_delay8
-```
-
-Each sweep writes `run_config.json` (server command, llama.cpp version, seed, trial order), per-trial task and request CSVs, and `summary_trials.csv` into its own folder. Trial order is shuffled with a fixed seed, and every slot is erased before each trial.
-
-**KV cost measurement** (any port; here 8090, 4 slots of 8k tokens):
-
-```
-llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf --port 8090 -c 32768 -np 4 -ngl 99 --cache-ram 0 --slot-save-path SLOT_DIR
-python experiments/kv_cost_probe.py --label f16 --save-dir SLOT_DIR
-```
-
----
-
-# Running Phase 2: Per-Pause KV Policies
-
-Phase 2 uses a tighter KV budget so active agents outnumber slots:
-
-```
-llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf --host 127.0.0.1 --port 8090 \
-  -c 16384 -np 4 -ngl 99 --cache-ram 0 --slot-save-path SLOT_DIR
-```
-
-**Trace replay** (TraceLab episodes):
-
-```
-# Our policy: min-waste with tail-aware reclaim and ready-step priority
-python -m src.agent_replay --policy min_waste --tail-aware --ready-priority \
-  --split test --arrival-rate 0.6 --trials 5 --save-dir SLOT_DIR
-
-# Baselines
-python -m src.agent_replay --policy release ...             # llama-server default behavior
-python -m src.agent_replay --policy offload ...             # save to disk at every tool call
-python -m src.agent_replay --policy preserve ...            # keep the slot reserved
-python -m src.agent_replay --policy ttl --ttl 1 ...         # Continuum-style time-to-live
-python -m src.agent_replay --policy release --max-active 6 ...   # fixed admission limit
-```
-
-Other options: `--split dev|test|all`, `--tool-scale` (multiply tool times), `--recompute-ms/--save-ms/--restore-ms` (per-token cost model; set from `kv_cost_probe.py` on the target machine). `--save-dir` must be the server's `--slot-save-path`.
-
-**Real agent** (ReAct on HotpotQA; for full-page search results use `--top-k 10 --max-words 400` with 16k-token slots, `-c 65536 -np 4`):
-
-```
-python -m src.react_agent --policy min_waste --tail-aware --ready-priority \
-  --split test --arrival-rate 2 --trials 3 --save-dir SLOT_DIR
-```
-
-**Analysis:**
-
-| Script | Purpose |
-| --- | --- |
-| `analysis/compare_policies.py results/replay/test` | Per-policy summary, long-episode fairness, plots |
-| `analysis/significance.py results/replay/test --baseline release` | Paired bootstrap 95% CIs vs. a baseline |
-| `analysis/explain_tail.py <run dirs>` | Predicted vs. actual tool time and reclaim behavior |
-| `analysis/plot_boundary.py results/replay/boundary` | Boundary study chart |
-| `python -m analysis.answer_agreement results/react/test` | Answer agreement across policies |
----
-
-# Results Map
-
-| Folder | Experiment |
-| --- | --- |
-| `results/runs/` | Phase 1 sweeps (team runs on macOS and Windows) and the idle-period sweep |
-| `results/kv_cost/` | KV cost measurements, `summary.md` |
-| `results/idle_sweep/` | KV reuse across tool calls |
-| `results/replay/m3`, `m4_dev`, `tail_dev` | Development-split policy runs |
-| `results/replay/test`, `tail_test` | Held-out test-split comparison |
-| `results/replay/boundary/` | Slot count, tool length, and slower-compute conditions |
-| `results/react/` | Real ReAct agent runs |
-
-Summaries: `results/kv_cost/summary.md`, `results/replay/summary.md`, `results/react/summary.md`.
----
-
-# Data Sources
-
-- **TraceLab** coding-agent trace dataset, SyFI Lab, University of Washington, CC BY 4.0 (<https://tracelab.cs.washington.edu>). `workloads/tracelab_episodes.json` is a scaled sample; to rebuild it, download `syfi_coding_trace.jsonl.gz` (release v0.0.2) and run `python scripts/prepare_tracelab.py <path>`.
-- **HotpotQA**, Yang et al., EMNLP 2018, CC BY-SA 4.0 (<https://hotpotqa.github.io>). `workloads/hotpotqa_tasks.json` is a 60-question sample of the distractor validation split; to rebuild it, run `scripts/prepare_hotpotqa.py` on the Hugging Face parquet file (needs `pyarrow`, which is not a project dependency).
-
 ---
 
 # Reproducibility
 
-The project includes several controls added during development:
+The project includes:
 
 - fixed-seed trial ordering,
 - repeated trials,
 - explicit server configuration logging,
 - cache clearing between trials,
 - request-level timing and token statistics,
-- TTFT / TPOT analysis,
+- TTFT / TPOT measurement,
 - failure and timeout tracking,
 - separate output directories,
-- development/test split evaluation for policy tuning.
+- development/test split evaluation,
+- output-token consistency checks,
+- policy-decision overhead measurements,
+- held-out test evaluation,
+- paired episode-level bootstrap confidence intervals.
 
-Earlier experiments revealed that reusable prompt caches can significantly distort context-size comparisons, so reported measurements explicitly control reusable state.
+Earlier experiments showed that reusable prompt caches can significantly distort context-size comparisons, so reported measurements explicitly control reusable state where appropriate.
+
+Results should always be reported together with:
+
+- machine / GPU model,
+- total system or unified memory,
+- GPU VRAM when applicable,
+- `llama.cpp` build,
+- model and quantization,
+- server context size,
+- number of slots,
+- KV-cache configuration,
+- memory measurement method.
+
+---
+
+# Phase 2 Milestones
+
+| Date | Milestone |
+| --- | --- |
+| Oct. 26, 2026 | Added KV cost characterization and TTFT / TPOT analysis |
+| Oct. 26, 2026 | Added idle-period sweep and scaled TraceLab workload |
+| Oct. 26, 2026 | Added per-pause KV trace replay |
+| Oct. 26, 2026 | Added on-demand min-waste and TTL tuning |
+| Oct. 26, 2026 | Added held-out test evaluation |
+| Oct. 26, 2026 | Added real ReAct agent on HotpotQA |
+| Oct. 26, 2026 | Added tail-aware min-waste reclaim |
+| Oct. 27, 2026 | Merged Phase 2 KV-policy implementation and documented results |
+| Nov. 17, 2026 | Independently reproduced the held-out TraceLab policy comparison on Apple M3 Pro |
+| Nov. 17, 2026 | Added M3 Pro KV size, recompute, save/restore, and host-cache characterization |
+| Nov. 17, 2026 | Added paired bootstrap confidence intervals for the M3 Pro reproduction |
+| Nov. 2026 | Final target-hardware / AWS validation |
+| Nov.–Dec. 2026 | Final ablations, cleanup, report, and presentation |
 
 ---
 
@@ -497,12 +872,20 @@ Earlier experiments revealed that reusable prompt caches can significantly disto
 - [x] idle-period sweep
 - [x] scaled TraceLab agent workload
 - [x] per-pause agent trace replay
-- [x] on-demand min-waste policy
+- [x] preserve / release / offload baselines
+- [x] fixed admission baseline
 - [x] TTL tuning
+- [x] on-demand min-waste policy
+- [x] tail-aware min-waste reclaim
+- [x] ready-step priority
 - [x] held-out test evaluation
 - [x] real ReAct agent on HotpotQA
-- [x] tail-aware min-waste reclaim policy
-- [x] confidence intervals, boundary study, and larger-context real-agent runs
-- [ ] final validation on AWS
+- [x] confidence intervals
+- [x] boundary studies
+- [x] independent M3 Pro policy reproduction
+- [x] exact M3 Pro memory and KV-cost characterization
+- [x] host-cache characterization
+- [ ] final target-hardware / AWS validation
 - [ ] final ablations and cleanup
-- [ ] final report / presentation
+- [ ] final report
+- [ ] final presentation
