@@ -14,6 +14,13 @@ The main question is:
 
 We evaluate several KV-management policies using controlled microbenchmarks, realistic agent traces, and a real ReAct agent workload.
 
+## Key results
+
+- Tail-aware min-waste cuts mean non-tool latency by 31–33% vs. the llama-server default and 13–17% vs. always-offload (RTX 5070, held-out TraceLab), with 44–63% fewer disk writes.
+- It beats baselines tuned on dev traces and is best in all five boundary conditions.
+- Independent M3 Pro reproduction: 79.8% vs. default, 14.2% vs. offload.
+- No benefit on a HotpotQA ReAct agent, where each step adds more new tokens than it reuses.
+
 ---
 
 # Phase 1: FIFO Baseline and Characterization
