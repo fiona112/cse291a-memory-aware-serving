@@ -921,4 +921,3 @@ Results should always be reported together with:
 - [x] exact M3 Pro memory and KV-cost characterization
 - [x] host-cache characterization
 - [x] final report
-- [ ] final presentation
