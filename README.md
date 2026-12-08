@@ -153,11 +153,24 @@ The goal is to minimize unnecessary recomputation, transfer overhead, slot conte
 
 # Experimental Hardware
 
-Results in this repository were collected on multiple development platforms. Hardware is reported alongside results because recomputation and KV-transfer costs are platform dependent.
+Results in this repository were collected on two laptops. Hardware is reported alongside results because recomputation and KV-transfer costs are platform dependent. Results from the two machines are reported separately and never combined.
+
+## RTX 5070 main platform
+
+Phase 2 policy development, the main held-out baseline comparison (`results/replay/test`, `results/replay/tail_test`), the boundary study, the idle-period sweep, and the HotpotQA ReAct agent were run on:
+
+```text
+Machine:         ASUS TUF Gaming F16 (FX608JPR)
+CPU:             Intel Core i7-14650HX (16 cores, 24 threads)
+Memory:          16 GB RAM
+GPU:             NVIDIA RTX 5070 Laptop GPU, 8 GB dedicated VRAM
+OS:              Windows 11
+llama.cpp:       build 11748 (CUDA)
+```
 
 ## Apple M3 Pro reproduction machine
 
-Recent local reproduction experiments were run on:
+The Phase 1 concurrency sweep and the independent reproduction of the held-out comparison were run on:
 
 ```text
 Machine:         14-inch MacBook Pro
@@ -182,13 +195,7 @@ commit:  620d2225c
 
 Because Apple Silicon uses **unified memory**, the GPU does not have a separate dedicated VRAM pool. CPU and GPU allocations share the same physical memory.
 
-## Other development hardware
-
-Earlier development also used an NVIDIA RTX 5070 Laptop GPU system.
-
-Results from different machines are kept separate because the relative cost of recomputation, storage transfer, and KV reuse depends strongly on the hardware.
-
-Final target-hardware / AWS validation is still pending.
+Results from different machines are kept separate because the relative cost of recomputation, storage transfer, and KV reuse depends strongly on the hardware. Recomputation is about 6x more expensive on the M3 Pro than on the RTX 5070.
 
 ---
 
@@ -467,6 +474,29 @@ python -m src.agent_replay \
 
 ---
 
+# RTX 5070 Main Results
+
+Held-out TraceLab test split, 4 slots, 5 trials per configuration. Values are p50 completion / mean non-tool time in seconds; tokens computed are at rate 0.6.
+
+| Policy | Rate 0.3 | Rate 0.6 | Tokens computed |
+| --- | --- | --- | --- |
+| Release (default) | 32.9 / 14.3 | 42.7 / 22.1 | 280k |
+| Admission K=6 (best on dev) | 48.3 / 27.4 | 59.5 / 34.5 | 75k |
+| Preserve | 90.4 / 59.7 | 101.0 / 69.9 | 38k |
+| TTL 1 s | 38.3 / 14.6 | 47.5 / 21.5 | 119k |
+| Offload | 27.8 / 11.6 | 35.2 / 17.5 | 38k |
+| **Tail-aware min-waste** | **26.5 / 9.6** | **31.5 / 15.2** | **38k** |
+
+Tail-aware min-waste (with ready-step priority) reduces mean non-tool time by 33% (95% CI 28–38%) at rate 0.3 and 31% (25–37%) at rate 0.6 relative to release, and by 17% (14–20%) and 13% (8–18%) relative to always-offload. It saves KV to disk only when a slot is needed: 78 and 118 saves per trial versus 211 for offload (44–63% fewer).
+
+Every trial of every policy completes all 20 test episodes with no failed or timed-out requests.
+
+Boundary study (`results/replay/boundary/`, rate 0.6, 3 trials): the policy beats both release and offload in all five conditions (2, 4, and 8 slots; tool times x0.3; half of the model on CPU). The gain grows with recomputation cost and shrinks with more slots.
+
+Data: `results/replay/test/`, `results/replay/tail_test/`, `results/replay/summary.md`.
+
+---
+
 # M3 Pro Reproduction Results
 
 At repository commit:
@@ -613,11 +643,17 @@ python -m src.react_agent \
   --save-dir SLOT_DIR
 ```
 
-HotpotQA generally uses shorter contexts than the TraceLab workload, making recomputation cheaper.
+On this workload (RTX 5070), KV policies give no benefit. With two retrieved paragraphs, release is within 0.1 s of the fastest policy in p50 at 1, 2, and 4 questions/s. Returning full search pages makes contexts longer but slower under KV policies: at 2 questions/s, offload is 35%, min-waste 52%, and TTL 97% slower than release.
 
-As a result, KV management provides smaller gains on this workload.
+The reason is the ratio of reusable context to new tokens per step:
 
-This acts as a useful boundary case: aggressive KV management is most valuable for workloads with longer contexts, repeated agent steps, and substantial contention.
+| Workload | Reusable | New | Ratio | Calls/episode |
+| --- | --- | --- | --- | --- |
+| TraceLab | 2,417 | 17 | 18.7x | 11.6 |
+| HotpotQA, 2 paragraphs | 359 | 258 | 1.9x | 2.4 |
+| HotpotQA, full page | 354 | 1,373 | 0.4x | 2.1 |
+
+KV management is most valuable when each step reuses much more context than it adds and many steps follow.
 
 ---
 
@@ -705,13 +741,13 @@ python analysis/significance.py \
 | `results/runs/` | Phase 1 sweeps and idle-period experiments |
 | `results/kv_cost/` | KV cost characterization |
 | `results/idle_sweep/` | KV reuse across tool pauses |
-| `results/replay/m3` | Early policy development |
-| `results/replay/m4_dev` | Development-split tuning |
-| `results/replay/tail_dev` | Tail-aware development experiments |
-| `results/replay/test` | Held-out policy evaluation |
-| `results/replay/tail_test` | Held-out tail-aware evaluation |
-| `results/replay/boundary/` | Boundary-condition studies |
-| `results/react/` | ReAct / HotpotQA evaluation |
+| `results/replay/m3` | Early policy development (RTX 5070) |
+| `results/replay/m4_dev` | Development-split tuning (RTX 5070) |
+| `results/replay/tail_dev` | Tail-aware development experiments (RTX 5070) |
+| `results/replay/test` | Held-out policy evaluation (RTX 5070) |
+| `results/replay/tail_test` | Held-out tail-aware evaluation (RTX 5070) |
+| `results/replay/boundary/` | Boundary-condition studies (RTX 5070) |
+| `results/react/` | ReAct / HotpotQA evaluation (RTX 5070) |
 | `results/phase2_minwaste_test/` | M3 Pro min-waste reproduction |
 | `results/phase2_offload_test/` | M3 Pro offload reproduction |
 | `results/phase2_release_test/` | M3 Pro release reproduction |
@@ -844,8 +880,7 @@ Results should always be reported together with:
 | Nov. 17, 2026 | Independently reproduced the held-out TraceLab policy comparison on Apple M3 Pro |
 | Nov. 17, 2026 | Added M3 Pro KV size, recompute, save/restore, and host-cache characterization |
 | Nov. 17, 2026 | Added paired bootstrap confidence intervals for the M3 Pro reproduction |
-| Nov. 2026 | Final target-hardware / AWS validation |
-| Nov.–Dec. 2026 | Final ablations, cleanup, report, and presentation |
+| Dec. 2026 | Final report |
 
 ---
 
@@ -885,7 +920,5 @@ Results should always be reported together with:
 - [x] independent M3 Pro policy reproduction
 - [x] exact M3 Pro memory and KV-cost characterization
 - [x] host-cache characterization
-- [ ] final target-hardware / AWS validation
-- [ ] final ablations and cleanup
-- [ ] final report
+- [x] final report
 - [ ] final presentation
